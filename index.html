@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>NTA Answer Checker (Static + Built-in Key)</title>
+  <title>NTA Answer Checker (Static + Select Key)</title>
   <style>
     body { font-family: Arial, sans-serif; max-width: 1100px; margin: 20px auto; padding: 10px; }
     h1 { font-size: 20px; }
     .box { border: 1px solid #ddd; padding: 12px; border-radius: 8px; margin-bottom: 12px; }
     label { display:block; margin: 8px 0 4px; }
-    input { width: 100%; padding: 8px; }
+    input, select { width: 100%; padding: 8px; }
     button { padding: 10px 14px; cursor: pointer; margin-top: 10px; }
     #status { white-space: pre-wrap; background:#f7f7f7; padding: 10px; border-radius: 6px; border:1px solid #eee; }
     table { border-collapse: collapse; width: 100%; margin-top: 12px; font-size: 14px; }
@@ -22,14 +22,21 @@
 </head>
 <body>
 
-<h1>NTA Answer Checker (Static JS + Built-in Answer Key)</h1>
+<h1>NTA Answer Checker (Static JS + Select Answer Key)</h1>
 <p class="muted">
-  Upload your response PDF. The official answer key is loaded automatically from <b>Book2.xlsx</b>.
+  Upload your response PDF, select the subject, and get the merged result + Excel download.
 </p>
 
 <div class="box">
+  <label>Select Subject / Answer Key</label>
+  <select id="subjectSelect">
+    <option value="english">English (Book2.xlsx)</option>
+    <option value="archeology">Archeology (Book3.xlsx)</option>
+  </select>
+
   <label>Upload Response PDF (text-based PDF)</label>
   <input type="file" id="pdfFile" accept="application/pdf" />
+
   <button id="runBtn">Extract + Merge</button>
 </div>
 
@@ -56,12 +63,12 @@
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 
 <script>
-  // Matches your python regex:
-  // r'Question ID\s*:\s*(\d+).*?Chosen Option\s*:\s*(\d+)'
   const QA_REGEX = /Question ID\s*:\s*(\d+).*?Chosen Option\s*:\s*(\d+)/gs;
 
-  // IMPORTANT: This file must exist beside index.html in your GitHub Pages
-  const OFFICIAL_EXCEL_PATH = "./Book2.xlsx";
+  const KEY_PATHS = {
+    english: "./Book2.xlsx",
+    archeology: "./Book3.xlsx"
+  };
 
   let mergedRows = [];
 
@@ -69,6 +76,7 @@
   const runBtn = document.getElementById("runBtn");
   const downloadBtn = document.getElementById("downloadBtn");
   const tableWrap = document.getElementById("tableWrap");
+  const subjectSelect = document.getElementById("subjectSelect");
 
   function setStatus(msg) {
     statusEl.textContent = msg;
@@ -95,8 +103,6 @@
 
       const page = await pdf.getPage(pageNum);
       const textContent = await page.getTextContent();
-
-      // join items into one string
       const pageText = textContent.items.map(it => it.str).join(" ");
 
       const matches = [...pageText.matchAll(QA_REGEX)];
@@ -115,14 +121,14 @@
     return pairs;
   }
 
-  async function loadOfficialKeyExcel() {
-    setStatus("Loading official key (Book2.xlsx) from site...");
+  async function loadOfficialKeyExcel(keyPath) {
+    setStatus(`Loading official key: ${keyPath} ...`);
 
-    const res = await fetch(OFFICIAL_EXCEL_PATH);
+    const res = await fetch(keyPath);
     if (!res.ok) {
       throw new Error(
-        `Could not load ${OFFICIAL_EXCEL_PATH} (HTTP ${res.status}). ` +
-        `Make sure Book2.xlsx is in the same folder as index.html on GitHub Pages.`
+        `Could not load ${keyPath} (HTTP ${res.status}). ` +
+        `Make sure the file exists in the same folder as index.html on GitHub Pages.`
       );
     }
 
@@ -132,8 +138,7 @@
     const sheetName = workbook.SheetNames[0];
     const sheet = workbook.Sheets[sheetName];
 
-    const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
-    return rows;
+    return XLSX.utils.sheet_to_json(sheet, { defval: "" });
   }
 
   function buildAnswerMap(officialRows) {
@@ -212,16 +217,23 @@
     tableWrap.innerHTML = html;
   }
 
-  function downloadExcel(rows) {
+  function downloadExcel(rows, subjectValue) {
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Merged");
 
-    XLSX.writeFile(wb, "answer_checking_output.xlsx");
+    const filename =
+      subjectValue === "english"
+        ? "answer_checking_english.xlsx"
+        : "answer_checking_archeology.xlsx";
+
+    XLSX.writeFile(wb, filename);
   }
 
   runBtn.addEventListener("click", async () => {
     const pdfFile = document.getElementById("pdfFile").files[0];
+    const subjectValue = subjectSelect.value;
+    const keyPath = KEY_PATHS[subjectValue];
 
     if (!pdfFile) {
       alert("Upload the Response PDF first.");
@@ -236,7 +248,7 @@
       setStatus("Reading response PDF...");
       const pdfBuffer = await readFileAsArrayBuffer(pdfFile);
 
-      // 1) Extract
+      // Extract
       setStatus("Extracting Question ID + Chosen Option from PDF...");
       const extractedPairs = await extractFromPDF(pdfBuffer);
 
@@ -250,18 +262,19 @@
         return;
       }
 
-      // 2) Load key (hardcoded file in repo)
-      const officialRows = await loadOfficialKeyExcel();
+      // Load official key based on dropdown
+      const officialRows = await loadOfficialKeyExcel(keyPath);
 
-      // 3) Merge
+      // Merge
       setStatus("Merging with official key...");
       mergedRows = mergeRows(extractedPairs, officialRows);
 
-      // 4) Stats
+      // Stats
       const correctCount = mergedRows.reduce((acc, r) => acc + (r.Match === 1 ? 1 : 0), 0);
 
       setStatus(
         `Done!\n` +
+        `Subject: ${subjectValue.toUpperCase()}\n` +
         `Extracted answers: ${extractedPairs.length}\n` +
         `Correct matches: ${correctCount}\n`
       );
@@ -278,7 +291,7 @@
 
   downloadBtn.addEventListener("click", () => {
     if (!mergedRows.length) return;
-    downloadExcel(mergedRows);
+    downloadExcel(mergedRows, subjectSelect.value);
   });
 </script>
 </body>
