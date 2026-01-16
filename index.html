@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>NTA Answer Checker (Static + Built-in Key)</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 1100px; margin: 20px auto; padding: 10px; }
+    h1 { font-size: 20px; }
+    .box { border: 1px solid #ddd; padding: 12px; border-radius: 8px; margin-bottom: 12px; }
+    label { display:block; margin: 8px 0 4px; }
+    input { width: 100%; padding: 8px; }
+    button { padding: 10px 14px; cursor: pointer; margin-top: 10px; }
+    #status { white-space: pre-wrap; background:#f7f7f7; padding: 10px; border-radius: 6px; border:1px solid #eee; }
+    table { border-collapse: collapse; width: 100%; margin-top: 12px; font-size: 14px; }
+    th, td { border: 1px solid #ddd; padding: 6px; text-align: left; }
+    th { background: #fafafa; }
+    .ok { color: green; font-weight: bold; }
+    .bad { color: red; font-weight: bold; }
+    .muted { color:#666; font-size: 13px; }
+  </style>
+</head>
+<body>
+
+<h1>NTA Answer Checker (Static JS + Built-in Answer Key)</h1>
+<p class="muted">
+  Upload your response PDF. The official answer key is loaded automatically from <b>Book2.xlsx</b>.
+</p>
+
+<div class="box">
+  <label>Upload Response PDF (text-based PDF)</label>
+  <input type="file" id="pdfFile" accept="application/pdf" />
+  <button id="runBtn">Extract + Merge</button>
+</div>
+
+<div class="box">
+  <div id="status">Status: Waiting...</div>
+</div>
+
+<div class="box">
+  <button id="downloadBtn" disabled>Download Merged Excel</button>
+</div>
+
+<div class="box">
+  <div id="tableWrap"></div>
+</div>
+
+<!-- ✅ pdf.js (stable global build) -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+</script>
+
+<!-- ✅ SheetJS -->
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+<script>
+  // Matches your python regex:
+  // r'Question ID\s*:\s*(\d+).*?Chosen Option\s*:\s*(\d+)'
+  const QA_REGEX = /Question ID\s*:\s*(\d+).*?Chosen Option\s*:\s*(\d+)/gs;
+
+  // IMPORTANT: This file must exist beside index.html in your GitHub Pages
+  const OFFICIAL_EXCEL_PATH = "./Book2.xlsx";
+
+  let mergedRows = [];
+
+  const statusEl = document.getElementById("status");
+  const runBtn = document.getElementById("runBtn");
+  const downloadBtn = document.getElementById("downloadBtn");
+  const tableWrap = document.getElementById("tableWrap");
+
+  function setStatus(msg) {
+    statusEl.textContent = msg;
+  }
+
+  function readFileAsArrayBuffer(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = reject;
+      fr.readAsArrayBuffer(file);
+    });
+  }
+
+  async function extractFromPDF(pdfArrayBuffer) {
+    const loadingTask = pdfjsLib.getDocument({ data: pdfArrayBuffer });
+    const pdf = await loadingTask.promise;
+
+    let pairs = [];
+    let totalFound = 0;
+
+    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+      setStatus(`Processing PDF page ${pageNum}/${pdf.numPages}...`);
+
+      const page = await pdf.getPage(pageNum);
+      const textContent = await page.getTextContent();
+
+      // join items into one string
+      const pageText = textContent.items.map(it => it.str).join(" ");
+
+      const matches = [...pageText.matchAll(QA_REGEX)];
+      if (matches.length) {
+        totalFound += matches.length;
+        for (const m of matches) {
+          pairs.push({
+            "Question ID": m[1],
+            "Chosen Option": m[2]
+          });
+        }
+      }
+    }
+
+    setStatus(`Extraction done.\nTotal pairs found: ${totalFound}`);
+    return pairs;
+  }
+
+  async function loadOfficialKeyExcel() {
+    setStatus("Loading official key (Book2.xlsx) from site...");
+
+    const res = await fetch(OFFICIAL_EXCEL_PATH);
+    if (!res.ok) {
+      throw new Error(
+        `Could not load ${OFFICIAL_EXCEL_PATH} (HTTP ${res.status}). ` +
+        `Make sure Book2.xlsx is in the same folder as index.html on GitHub Pages.`
+      );
+    }
+
+    const arrayBuffer = await res.arrayBuffer();
+
+    const workbook = XLSX.read(arrayBuffer, { type: "array" });
+    const sheetName = workbook.SheetNames[0];
+    const sheet = workbook.Sheets[sheetName];
+
+    const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+    return rows;
+  }
+
+  function buildAnswerMap(officialRows) {
+    const map = new Map();
+
+    for (const row of officialRows) {
+      const qid = String(row["QuestionID"] ?? "").trim();
+      const correct = String(row["Correct Option(s)"] ?? "").trim();
+
+      if (qid) {
+        map.set(qid, {
+          QuestionID: qid,
+          "Correct Option(s)": correct
+        });
+      }
+    }
+
+    return map;
+  }
+
+  function mergeRows(extractedPairs, officialRows) {
+    const answerMap = buildAnswerMap(officialRows);
+
+    return extractedPairs.map(p => {
+      const qid = String(p["Question ID"]).trim();
+      const chosen = String(p["Chosen Option"]).trim();
+
+      const off = answerMap.get(qid) || {};
+      const correct = String(off["Correct Option(s)"] ?? "").trim();
+
+      const match = (chosen !== "" && correct !== "" && chosen === correct) ? 1 : 0;
+
+      return {
+        "Question ID": qid,
+        "Chosen Option": chosen,
+        "Correct Option(s)": correct,
+        "Match": match
+      };
+    });
+  }
+
+  function renderTable(rows, limit = 200) {
+    if (!rows.length) {
+      tableWrap.innerHTML = "<p>No rows to display.</p>";
+      return;
+    }
+
+    const showRows = rows.slice(0, limit);
+
+    let html = `<p>Showing ${showRows.length} / ${rows.length} rows</p>`;
+    html += `<table>
+      <thead>
+        <tr>
+          <th>Question ID</th>
+          <th>Chosen Option</th>
+          <th>Correct Option(s)</th>
+          <th>Match</th>
+        </tr>
+      </thead>
+      <tbody>
+    `;
+
+    for (const r of showRows) {
+      const cls = r.Match === 1 ? "ok" : "bad";
+      html += `
+        <tr>
+          <td>${r["Question ID"]}</td>
+          <td>${r["Chosen Option"]}</td>
+          <td>${r["Correct Option(s)"]}</td>
+          <td class="${cls}">${r["Match"]}</td>
+        </tr>
+      `;
+    }
+
+    html += `</tbody></table>`;
+    tableWrap.innerHTML = html;
+  }
+
+  function downloadExcel(rows) {
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Merged");
+
+    XLSX.writeFile(wb, "answer_checking_output.xlsx");
+  }
+
+  runBtn.addEventListener("click", async () => {
+    const pdfFile = document.getElementById("pdfFile").files[0];
+
+    if (!pdfFile) {
+      alert("Upload the Response PDF first.");
+      return;
+    }
+
+    downloadBtn.disabled = true;
+    tableWrap.innerHTML = "";
+    mergedRows = [];
+
+    try {
+      setStatus("Reading response PDF...");
+      const pdfBuffer = await readFileAsArrayBuffer(pdfFile);
+
+      // 1) Extract
+      setStatus("Extracting Question ID + Chosen Option from PDF...");
+      const extractedPairs = await extractFromPDF(pdfBuffer);
+
+      if (!extractedPairs.length) {
+        setStatus(
+          "No Question ID + Chosen Option pairs found.\n\n" +
+          "This usually happens if:\n" +
+          "1) The PDF has no selectable text (scanned)\n" +
+          "2) The formatting is different from expected\n"
+        );
+        return;
+      }
+
+      // 2) Load key (hardcoded file in repo)
+      const officialRows = await loadOfficialKeyExcel();
+
+      // 3) Merge
+      setStatus("Merging with official key...");
+      mergedRows = mergeRows(extractedPairs, officialRows);
+
+      // 4) Stats
+      const correctCount = mergedRows.reduce((acc, r) => acc + (r.Match === 1 ? 1 : 0), 0);
+
+      setStatus(
+        `Done!\n` +
+        `Extracted answers: ${extractedPairs.length}\n` +
+        `Correct matches: ${correctCount}\n`
+      );
+
+      renderTable(mergedRows);
+      downloadBtn.disabled = false;
+
+    } catch (err) {
+      console.error(err);
+      setStatus("ERROR:\n" + (err?.message || String(err)));
+      alert("Error occurred. Check status + console.");
+    }
+  });
+
+  downloadBtn.addEventListener("click", () => {
+    if (!mergedRows.length) return;
+    downloadExcel(mergedRows);
+  });
+</script>
+</body>
+</html>
